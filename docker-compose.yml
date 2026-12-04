@@ -1,0 +1,14 @@
+services:
+  debate-draw:
+    build: .
+    container_name: debate-draw
+    ports:
+      - "8000:8000"
+    volumes:
+      - debate-data:/data
+    environment:
+      DEBATE_DB_PATH: /data/debate.db
+    restart: unless-stopped
+
+volumes:
+  debate-data:
