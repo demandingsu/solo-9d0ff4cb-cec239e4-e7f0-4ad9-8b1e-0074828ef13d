@@ -68,27 +68,32 @@ def weighted_draw(
     allowed: Sequence[int],
     match_idx: int,
     rng: random.Random | None = None,
+    topic_count: int | None = None,
 ) -> tuple[int, list[int]]:
     """按等概率完整分题的边际权重，为指定场次抽一道题。
 
     :param allowed: 全部场次的允许辩题掩码。
     :param match_idx: 本次要抽的场次下标。
     :param rng: 可选随机源（测试可传入固定种子的 ``random.Random``）。
+    :param topic_count: 本轮辩题总数；给出时权重列表覆盖全部辩题下标
+                        （不可行的辩题显式记为 0），便于调用方原样回显。
     :return: ``(抽中的辩题下标, 每个候选辩题的权重列表)``，
              权重即“固定该辩题后剩余完备匹配数”，不可行的候选权重为 0。
     :raises ValueError: 不存在任何完整分题，或该场次无可抽辩题。
     """
     if rng is None:
         rng = random
+    if topic_count is None:
+        topic_count = max((row.bit_length() for row in allowed), default=0)
     opts = allowed[match_idx]
-    weights: list[int] = []
+    weights: list[int] = [0] * topic_count
     total = 0
-    for t in range(max(row.bit_length() for row in allowed)) if allowed else range(0):
+    for t in range(topic_count):
         if opts & (1 << t):
             w = completions_if_fixed(allowed, match_idx, t)
         else:
             w = 0
-        weights.append(w)
+        weights[t] = w
         total += w
     if total == 0:
         raise ValueError("no feasible complete assignment remains")

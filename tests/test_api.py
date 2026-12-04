@@ -1,10 +1,7 @@
-"""API 层测试：建轮校验、抽题幂等、补报退回规则、并发入账顺序。"""
+"""API 层测试：建轮校验、抽题幂等、补报退回规则、并发入账顺序、多轮并办。"""
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 import threading
 
 import pytest
@@ -294,3 +291,292 @@ def test_concurrent_forbids_are_serialized_and_state_consistent(client):
         ).json()
         assert body["topic_idx"] not in used
         used.add(body["topic_idx"])
+
+
+# ---------------------------------------------------------------- 多轮并行
+
+def test_two_rounds_progress_independently(client):
+    """两轮并办：一轮抽题/补报不影响另一轮的结果与权重。"""
+    p1 = make_round_payload()
+    p1["name"] = "甲轮"
+    p2 = make_round_payload()
+    p2["name"] = "乙轮"
+    r1 = client.post("/rounds", json=p1).json()["id"]
+    r2 = client.post("/rounds", json=p2).json()["id"]
+
+    # 交替抽题与补报，两轮互不干扰
+    d1 = client.post(f"/rounds/{r1}/draw", json={"match_idx": 0, "seed": 21}).json()
+    d2 = client.post(f"/rounds/{r2}/draw", json={"match_idx": 0, "seed": 22}).json()
+    assert set(d1["candidate_weights"]) == set(d2["candidate_weights"])
+    assert d1["candidate_weights"] == d2["candidate_weights"]
+
+    f1 = client.post(f"/rounds/{r1}/forbidden", json={"team_idx": 1, "topic_idx": 2})
+    assert f1.status_code == 200
+    # 甲轮补报后，甲轮第一场再抽仍然是原题（幂等），乙轮不受影响
+    again1 = client.post(f"/rounds/{r1}/draw", json={"match_idx": 0}).json()
+    assert again1["reused"] is True and again1["topic_idx"] == d1["topic_idx"]
+    again2 = client.post(f"/rounds/{r2}/draw", json={"match_idx": 0}).json()
+    assert again2["reused"] is True and again2["topic_idx"] == d2["topic_idx"]
+
+    # 两轮的流水各自独立，序号全局递增但绝不串轮
+    e1 = client.get(f"/rounds/{r1}/events").json()
+    e2 = client.get(f"/rounds/{r2}/events").json()
+    assert all(e["round_id"] == r1 for e in e1)
+    assert all(e["round_id"] == r2 for e in e2)
+    assert [e["kind"] for e in e1] == ["round_created", "draw", "forbid_added"]
+    assert [e["kind"] for e in e2] == ["round_created", "draw"]
+
+    for rid in (r1, r2):
+        assert client.get(f"/rounds/{rid}/pending").json() == [
+            {"match_idx": 1, "label": "第二场", "team_a": "C队", "team_b": "D队"},
+            {"match_idx": 2, "label": "第三场", "team_a": "A队", "team_b": "C队"},
+        ]
+
+
+def test_rounds_can_draw_concurrently(client):
+    """两轮同时在多个线程里抽题/补报：全部成功，结果自洽、无 5xx。"""
+    p1 = make_round_payload()
+    p1["name"] = "甲轮"
+    p2 = make_round_payload()
+    p2["name"] = "乙轮"
+    r1 = client.post("/rounds", json=p1).json()["id"]
+    r2 = client.post("/rounds", json=p2).json()["id"]
+
+    barrier = threading.Barrier(6)
+    errors: list[str] = []
+
+    def draw(rid: int, match_idx: int, seed: int):
+        barrier.wait()
+        c = TestClient(client.app)
+        r = c.post(f"/rounds/{rid}/draw", json={"match_idx": match_idx, "seed": seed})
+        if r.status_code != 200:
+            errors.append(f"draw {rid}/{match_idx}: {r.status_code} {r.text}")
+
+    def forbid(rid: int, team_idx: int, topic_idx: int):
+        barrier.wait()
+        c = TestClient(client.app)
+        r = c.post(
+            f"/rounds/{rid}/forbidden",
+            json={"team_idx": team_idx, "topic_idx": topic_idx},
+        )
+        if r.status_code not in (200, 409):
+            errors.append(f"forbid {rid}/{team_idx}/{topic_idx}: {r.status_code} {r.text}")
+
+    threads = [
+        threading.Thread(target=draw, args=(r1, 0, 31)),
+        threading.Thread(target=draw, args=(r1, 1, 32)),
+        threading.Thread(target=draw, args=(r2, 0, 33)),
+        threading.Thread(target=draw, args=(r2, 1, 34)),
+        threading.Thread(target=forbid, args=(r1, 1, 2)),
+        threading.Thread(target=forbid, args=(r2, 1, 2)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+    for rid in (r1, r2):
+        # 各轮内两场抽中的题互不相同；已抽题不违规（B队补报禁题2 若入账则题2 不应被该队场次抽中）
+        results = client.get(f"/rounds/{rid}/results").json()
+        assert len(results) == 2
+        assert results[0]["topic_idx"] != results[1]["topic_idx"]
+        events = client.get(f"/rounds/{rid}/events").json()
+        assert [e["kind"] for e in events][0] == "round_created"
+        assert len(events) <= 4
+        # 剩余场次仍可抽齐
+        rest = client.post(f"/rounds/{rid}/draw", json={"match_idx": 2, "seed": 35}).json()
+        assert rest["topic_idx"] not in {m["topic_idx"] for m in results}
+
+
+def test_redraw_does_not_add_event_and_rejected_forbid_keeps_state(client):
+    """同场重抽只回显原题、流水只记首次；补报退回时结果/禁题/流水都不变。"""
+    rid = client.post("/rounds", json=make_round_payload()).json()["id"]
+    first = client.post(f"/rounds/{rid}/draw", json={"match_idx": 0, "seed": 1}).json()
+    client.post(f"/rounds/{rid}/draw", json={"match_idx": 0, "seed": 2})
+    client.post(f"/rounds/{rid}/draw", json={"match_idx": 0, "seed": 3})
+    events = client.get(f"/rounds/{rid}/events").json()
+    assert [e["kind"] for e in events] == ["round_created", "draw"]
+
+    # 补报已抽中的题 → 409，禁题集合与流水均不变
+    r = client.post(
+        f"/rounds/{rid}/forbidden", json={"team_idx": 0, "topic_idx": first["topic_idx"]}
+    )
+    assert r.status_code == 409
+    assert client.get(f"/rounds/{rid}/events").json() == events
+    detail = client.get(f"/rounds/{rid}").json()
+    assert detail["matches"][0]["drawn_topic_idx"] == first["topic_idx"]
+
+    # 剩余无法分齐的补报同样退回，不落禁题（紧凑场景）
+    tight = {
+        "name": "紧凑轮",
+        "topics": ["题甲", "题乙"],
+        "teams": [
+            {"name": "A队", "forbidden": []},
+            {"name": "B队", "forbidden": []},
+            {"name": "C队", "forbidden": []},
+        ],
+        "matches": [
+            {"label": "第一场", "team_a": 0, "team_b": 1},
+            {"label": "第二场", "team_a": 1, "team_b": 2},
+        ],
+    }
+    rid2 = client.post("/rounds", json=tight).json()["id"]
+    d = client.post(f"/rounds/{rid2}/draw", json={"match_idx": 0, "seed": 9}).json()
+    before = client.get(f"/rounds/{rid2}/events").json()
+    rr = client.post(
+        f"/rounds/{rid2}/forbidden", json={"team_idx": 1, "topic_idx": 1 - d["topic_idx"]}
+    )
+    assert rr.status_code == 409
+    assert client.get(f"/rounds/{rid2}/events").json() == before
+    # 该队禁题仍为空（没有落库）
+    got = client.post(f"/rounds/{rid2}/draw", json={"match_idx": 1, "seed": 9}).json()
+    assert got["topic_idx"] == 1 - d["topic_idx"]
+
+
+def test_write_failure_keeps_previous_results_and_forbidden(client, monkeypatch):
+    """落库中途失败：抽题结果/禁题集合回滚，本次不记流水。"""
+    from app import service
+
+    rid = client.post("/rounds", json=make_round_payload()).json()["id"]
+    first = client.post(f"/rounds/{rid}/draw", json={"match_idx": 0, "seed": 2}).json()
+    events_before = client.get(f"/rounds/{rid}/events").json()
+    forbidden_before = client.get(f"/rounds/{rid}").json()
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("simulated write failure")
+
+    monkeypatch.setattr(service, "_append_event", boom)
+    # 让异常透出为 500，而不是测试客户端直接抛出
+    with TestClient(client.app, raise_server_exceptions=False) as failing:
+        r = failing.post(f"/rounds/{rid}/draw", json={"match_idx": 1, "seed": 3})
+        assert r.status_code == 500
+        r2 = failing.post(f"/rounds/{rid}/forbidden", json={"team_idx": 1, "topic_idx": 2})
+        assert r2.status_code == 500
+
+    # 失败后：第一场仍是原题，第二场仍未揭晓，禁题与流水均未变
+    assert [m["match_idx"] for m in client.get(f"/rounds/{rid}/results").json()] == [0]
+    got = client.get(f"/rounds/{rid}").json()
+    assert got["matches"][0]["drawn_topic_idx"] == first["topic_idx"]
+    assert got["matches"][1]["status"] == "pending"
+    assert client.get(f"/rounds/{rid}/events").json() == events_before
+    assert got["teams"] == forbidden_before["teams"]
+
+    # 恢复后仍可正常抽题与补报
+    monkeypatch.undo()
+    r3 = client.post(f"/rounds/{rid}/draw", json={"match_idx": 1, "seed": 3})
+    assert r3.status_code == 200, r3.text
+    r4 = client.post(f"/rounds/{rid}/forbidden", json={"team_idx": 1, "topic_idx": 2})
+    assert r4.status_code == 200, r4.text
+
+
+def test_one_round_drawing_does_not_block_another_round(client, monkeypatch):
+    """一轮计算权重时，另一轮的抽题/补报仍能入账（按轮加锁、短写事务）。"""
+    from app import service
+
+    p1 = make_round_payload()
+    p1["name"] = "慢轮"
+    p2 = make_round_payload()
+    p2["name"] = "快轮"
+    r1 = client.post("/rounds", json=p1).json()["id"]
+    r2 = client.post("/rounds", json=p2).json()["id"]
+
+    orig = service.matching.weighted_draw
+    entered = threading.Event()
+    release = threading.Event()
+    other_done = threading.Event()
+
+    def slow_draw(*args, **kwargs):
+        # 慢轮先发起抽题，因此第一次进入权重计算的一定是慢轮；
+        # 让它在“计算中”停住，验证快轮仍能完成整笔入账。
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=5), "other round made no progress"
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(service.matching, "weighted_draw", slow_draw)
+
+    def slow():
+        c = TestClient(client.app)
+        r = c.post(f"/rounds/{r1}/draw", json={"match_idx": 0, "seed": 1})
+        assert r.status_code == 200, r.text
+
+    def fast():
+        assert entered.wait(timeout=5)
+        c = TestClient(client.app)
+        r = c.post(f"/rounds/{r2}/draw", json={"match_idx": 0, "seed": 2})
+        assert r.status_code == 200, r.text
+        rf = c.post(f"/rounds/{r2}/forbidden", json={"team_idx": 1, "topic_idx": 2})
+        assert rf.status_code == 200, rf.text
+        other_done.set()
+        release.set()
+
+    t_slow = threading.Thread(target=slow, name="slow-round")
+    t_fast = threading.Thread(target=fast, name="fast-round")
+    t_slow.start(); t_fast.start()
+    t_slow.join(timeout=10); t_fast.join(timeout=10)
+    assert other_done.is_set()
+    assert not t_slow.is_alive() and not t_fast.is_alive()
+
+    # 两轮都完整入账：慢轮 1 条 draw，快轮 1 条 draw + 1 条 forbid
+    e1 = client.get(f"/rounds/{r1}/events").json()
+    e2 = client.get(f"/rounds/{r2}/events").json()
+    assert [e["kind"] for e in e1] == ["round_created", "draw"]
+    assert [e["kind"] for e in e2] == ["round_created", "draw", "forbid_added"]
+
+
+def test_same_round_draw_rechecks_at_final_write(client, monkeypatch):
+    """同轮抽题与补报撞车：补报先入账 → 抽题按最新禁题重算，不得抽中该题。
+
+    正常部署下同轮写操作由轮锁串行，此场景不会发生；这里临时去掉轮锁，
+    专门验证“读快照→落库”之间的复核逻辑（也覆盖未来多进程部署的兜底）。
+    """
+    import contextlib
+
+    from app import service
+
+    rid = client.post("/rounds", json=make_round_payload()).json()["id"]
+    orig = service.matching.weighted_draw
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_draw(*args, **kwargs):
+        # 该用例只有 draw 线程会进入权重计算
+        entered.set()
+        assert release.wait(timeout=5), "forbid made no progress"
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(service.matching, "weighted_draw", slow_draw)
+    monkeypatch.setattr(service, "round_lock", lambda _rid: contextlib.nullcontext())
+    out: dict = {}
+
+    def draw():
+        c = TestClient(client.app)
+        out["draw"] = c.post(
+            f"/rounds/{rid}/draw", json={"match_idx": 0, "seed": 4}
+        ).json()
+
+    def forbid():
+        assert entered.wait(timeout=5)
+        c = TestClient(client.app)
+        r = c.post(f"/rounds/{rid}/forbidden", json={"team_idx": 1, "topic_idx": 2})
+        out["forbid_status"] = r.status_code
+        out["forbid"] = r.json()
+        release.set()
+
+    t1 = threading.Thread(target=draw, name="draw-thread")
+    t2 = threading.Thread(target=forbid, name="forbid-thread")
+    t1.start(); t2.start()
+    t1.join(timeout=10); t2.join(timeout=10)
+
+    # 补报在抽题读快照之后、落库之前入账：抽题落库时按最新禁题复核，
+    # 若原权重里题2 会被抽中，则改抽其他题（等价于补报先生效）
+    assert out["forbid_status"] == 200
+    assert out["draw"]["topic_idx"] != 2
+    assert out["draw"]["candidate_weights"]["2"] == 0
+    results = client.get(f"/rounds/{rid}/results").json()
+    assert len(results) == 1 and results[0]["topic_idx"] != 2
+    # 流水严格按入账先后：先补报、后抽题
+    kinds = [e["kind"] for e in client.get(f"/rounds/{rid}/events").json()]
+    assert kinds == ["round_created", "forbid_added", "draw"]
+

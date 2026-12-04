@@ -1,4 +1,13 @@
-"""业务逻辑：建轮、抽题、补报禁题、查询。"""
+"""业务逻辑：建轮、抽题、补报禁题、查询。
+
+并发模型（单进程单容器部署）：
+
+* 每轮一把 ``round_lock``：同一轮的抽题/补报串行，按抢到锁的先后入账；
+  不同轮的请求互不阻塞，可同时抽题、补报。
+* 锁内先读快照、做纯计算（权重 / 可行性），最后才进短写事务落库。
+  落库时再次复核快照未被同轮的其他请求改写（轮锁保证同轮不会改，
+  但保留校验以防将来锁被绕过），失败则整体回滚、不记流水。
+"""
 
 from __future__ import annotations
 
@@ -7,7 +16,7 @@ import random
 import sqlite3
 
 from . import matching
-from .db import get_conn, transaction
+from .db import get_conn, round_lock, transaction
 from .schemas import DrawIn, ForbidIn, RoundCreate
 
 
@@ -68,17 +77,57 @@ def _allowed_masks(
     return [full & ~(forb[m["a_idx"]] | forb[m["b_idx"]]) for m in matches]
 
 
-def _remaining_masks(allowed: list[int], conn: sqlite3.Connection, round_id: int) -> list[int]:
-    """剔除已揭晓场次，并把已用辩题从剩余场次的允许集合中去掉。"""
+def _pending_state(
+    conn: sqlite3.Connection,
+    round_id: int,
+    topic_count: int,
+    extra_forbidden: tuple[int, int] | None = None,
+) -> tuple[list[int], list[int], list[int]]:
+    """返回 ``(待抽场次 idx, 各自剩余允许掩码, 已用辩题掩码)``。
+
+    * 已揭晓场次不进入待抽列表；
+    * 已揭晓场次用过的辩题从所有待抽场次的允许集合中剔除；
+    * ``extra_forbidden=(team_id, topic_idx)`` 用于补报可行性模拟：
+      只从该队参与的待抽场次允许集合中去掉该题，不改数据库。
+    """
+    allowed = _allowed_masks(conn, round_id, topic_count)
     used = 0
-    drawn = conn.execute(
-        "SELECT idx, drawn_topic_idx FROM matches WHERE round_id = ?", (round_id,)
-    ).fetchall()
-    drawn_map = {r["idx"]: r["drawn_topic_idx"] for r in drawn}
-    for idx, topic in drawn_map.items():
-        if topic is not None:
-            used |= 1 << topic
-    return [row & ~used for i, row in enumerate(allowed) if drawn_map[i] is None]
+    pending_idx: list[int] = []
+    masks: list[int] = []
+    for m in conn.execute(
+        """
+        SELECT m.idx, m.team_a, m.team_b, m.drawn_topic_idx
+        FROM matches m WHERE m.round_id = ? ORDER BY m.idx
+        """,
+        (round_id,),
+    ):
+        if m["drawn_topic_idx"] is not None:
+            used |= 1 << m["drawn_topic_idx"]
+            continue
+        mask = allowed[m["idx"]]
+        if extra_forbidden is not None and (
+            m["team_a"] == extra_forbidden[0] or m["team_b"] == extra_forbidden[0]
+        ):
+            mask &= ~(1 << extra_forbidden[1])
+        pending_idx.append(m["idx"])
+        masks.append(mask)
+    masks = [row & ~used for row in masks]
+    return pending_idx, masks, used
+
+
+def _weights_dict(weights: list[int]) -> dict[str, int]:
+    """权重列表 → {辩题下标字符串: 权重}，原样存库并回显。"""
+    return {str(i): w for i, w in enumerate(weights)}
+
+
+def _append_event(
+    conn: sqlite3.Connection, round_id: int, kind: str, detail: dict
+) -> None:
+    """在写事务内追加一条入账流水；与业务变更同事务提交。"""
+    conn.execute(
+        "INSERT INTO event_log(round_id, kind, detail) VALUES (?, ?, ?)",
+        (round_id, kind, json.dumps(detail)),
+    )
 
 
 # ---------------------------------------------------------------- 建轮
@@ -153,55 +202,94 @@ def create_round(payload: RoundCreate) -> int:
 # ---------------------------------------------------------------- 抽题
 
 def draw(round_id: int, payload: DrawIn) -> dict:
-    rng = random.Random(payload.seed) if payload.seed is not None else random
-    with transaction() as conn:
-        _load_round(conn, round_id)
-        match = conn.execute(
-            "SELECT * FROM matches WHERE round_id = ? AND idx = ?",
-            (round_id, payload.match_idx),
-        ).fetchone()
-        if match is None:
-            raise ServiceError(404, f"match {payload.match_idx} not found in round {round_id}")
+    # 只在本轮锁内串行；其他轮次不等待本轮的读快照与权重计算。
+    with round_lock(round_id):
+        rng = random.Random(payload.seed) if payload.seed is not None else random
 
-        # 已揭晓：再次抽返回原题（幂等）
-        if match["drawn_topic_idx"] is not None:
-            weights = json.loads(match["draw_weights"] or "{}")
-            return _draw_response(conn, round_id, match, reused=True, weights=weights)
+        # 1) 读快照并做纯计算（不持有 SQLite 写事务）
+        with get_conn() as conn:
+            _load_round(conn, round_id)
+            match = conn.execute(
+                "SELECT * FROM matches WHERE round_id = ? AND idx = ?",
+                (round_id, payload.match_idx),
+            ).fetchone()
+            if match is None:
+                raise ServiceError(
+                    404, f"match {payload.match_idx} not found in round {round_id}"
+                )
 
-        topic_count = conn.execute(
-            "SELECT topic_count FROM rounds WHERE id = ?", (round_id,)
-        ).fetchone()["topic_count"]
-        allowed = _allowed_masks(conn, round_id, topic_count)
-        remaining = _remaining_masks(allowed, conn, round_id)
+            # 已揭晓：再次抽返回原题（幂等），不改库、不新增流水
+            if match["drawn_topic_idx"] is not None:
+                weights = json.loads(match["draw_weights"] or "{}")
+                return _draw_response(conn, round_id, match, reused=True, weights=weights)
 
-        # 剩余场次在允许图中的原下标顺序；定位本场在其中的位置
-        pending_idx = [
-            r["idx"]
-            for r in conn.execute(
-                "SELECT idx FROM matches WHERE round_id = ? AND drawn_topic_idx IS NULL "
-                "ORDER BY idx", (round_id,)
+            topic_count = conn.execute(
+                "SELECT topic_count FROM rounds WHERE id = ?", (round_id,)
+            ).fetchone()["topic_count"]
+            pending_idx, remaining, _ = _pending_state(conn, round_id, topic_count)
+            snapshot_idx = pending_idx
+            pos = pending_idx.index(payload.match_idx)
+
+            if matching.count_matchings(remaining) == 0:
+                # 正常流程不应出现：补报拦截保证始终可分齐
+                raise ServiceError(409, "remaining matches can no longer be fully assigned")
+
+            topic_idx, weights = matching.weighted_draw(
+                remaining, pos, rng, topic_count=topic_count
             )
-        ]
-        pos = pending_idx.index(payload.match_idx)
 
-        if matching.count_matchings(remaining) == 0:
-            # 正常流程不应出现：补报拦截保证始终可分齐
-            raise ServiceError(409, "remaining matches can no longer be fully assigned")
-
-        topic_idx, weights = matching.weighted_draw(remaining, pos, rng)
-        weights_obj = {str(i): w for i, w in enumerate(weights)}
-        conn.execute(
-            "UPDATE matches SET drawn_topic_idx = ?, drawn_at = datetime('now'), "
-            "draw_weights = ? WHERE id = ?",
-            (topic_idx, json.dumps(weights_obj), match["id"]),
-        )
-        conn.execute(
-            "INSERT INTO event_log(round_id, kind, detail) VALUES (?, ?, ?)",
-            (round_id, "draw",
-             json.dumps({"match_idx": payload.match_idx, "topic_idx": topic_idx})),
-        )
-        row = conn.execute("SELECT * FROM matches WHERE id = ?", (match["id"],)).fetchone()
-        return _draw_response(conn, round_id, row, reused=False, weights=weights_obj)
+        # 2) 短写事务：按最新已揭晓结果/禁题复核并落库；
+        #    任何失败都整体回滚，原有结果与禁题不变、本次不记流水。
+        with transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM matches WHERE round_id = ? AND idx = ?",
+                (round_id, payload.match_idx),
+            ).fetchone()
+            if row is None:
+                raise ServiceError(
+                    404, f"match {payload.match_idx} not found in round {round_id}"
+                )
+            if row["drawn_topic_idx"] is not None:
+                # 快照后被同轮其他请求抢先入账：按入账先后，本次只回显已入账结果
+                return _draw_response(
+                    conn, round_id, row, reused=True,
+                    weights=json.loads(row["draw_weights"] or "{}"),
+                )
+            topic_count = conn.execute(
+                "SELECT topic_count FROM rounds WHERE id = ?", (round_id,)
+            ).fetchone()["topic_count"]
+            pending_idx, latest, _ = _pending_state(conn, round_id, topic_count)
+            pos_now = pending_idx.index(payload.match_idx)
+            weights_obj = _weights_dict(weights)
+            if pending_idx != snapshot_idx or latest != remaining:
+                # 读快照到落库之间同轮的已揭晓结果/禁题已变化：
+                # 以入账时点为准重算权重并重抽，保证以最新禁题与已揭晓题为前提。
+                try:
+                    topic_idx, weights = matching.weighted_draw(
+                        latest, pos_now, rng, topic_count=topic_count
+                    )
+                except ValueError:
+                    raise ServiceError(
+                        409,
+                        "remaining matches can no longer be fully assigned; "
+                        "please retry the draw",
+                    )
+                weights_obj = _weights_dict(weights)
+            if not (latest[pos_now] & (1 << topic_idx)):
+                raise ServiceError(
+                    409, "concurrent change in this round; please retry the draw"
+                )
+            conn.execute(
+                "UPDATE matches SET drawn_topic_idx = ?, drawn_at = datetime('now'), "
+                "draw_weights = ? WHERE id = ?",
+                (topic_idx, json.dumps(weights_obj), row["id"]),
+            )
+            _append_event(
+                conn, round_id, "draw",
+                {"match_idx": payload.match_idx, "topic_idx": topic_idx},
+            )
+            row = conn.execute("SELECT * FROM matches WHERE id = ?", (row["id"],)).fetchone()
+            return _draw_response(conn, round_id, row, reused=False, weights=weights_obj)
 
 
 def _draw_response(
@@ -235,87 +323,79 @@ def _draw_response(
 # ---------------------------------------------------------------- 补报禁题
 
 def add_forbidden(round_id: int, payload: ForbidIn) -> dict:
-    with transaction() as conn:
-        _load_round(conn, round_id)
-        topic_count = conn.execute(
-            "SELECT topic_count FROM rounds WHERE id = ?", (round_id,)
-        ).fetchone()["topic_count"]
-        if payload.topic_idx >= topic_count:
-            raise ServiceError(422, f"topic index {payload.topic_idx} out of range")
-        team = conn.execute(
-            "SELECT * FROM teams WHERE round_id = ? AND idx = ?",
-            (round_id, payload.team_idx),
-        ).fetchone()
-        if team is None:
-            raise ServiceError(404, f"team index {payload.team_idx} not found in round {round_id}")
+    # 只锁本轮；其他轮的补报与抽题可同时入账。
+    with round_lock(round_id):
+        # 1) 读快照 + 校验/模拟（不持有 SQLite 写事务）
+        with get_conn() as conn:
+            _load_round(conn, round_id)
+            topic_count = conn.execute(
+                "SELECT topic_count FROM rounds WHERE id = ?", (round_id,)
+            ).fetchone()["topic_count"]
+            if payload.topic_idx >= topic_count:
+                raise ServiceError(422, f"topic index {payload.topic_idx} out of range")
+            team = conn.execute(
+                "SELECT * FROM teams WHERE round_id = ? AND idx = ?",
+                (round_id, payload.team_idx),
+            ).fetchone()
+            if team is None:
+                raise ServiceError(
+                    404, f"team index {payload.team_idx} not found in round {round_id}"
+                )
+            team_id = team["id"]
+            team_name = team["name"]
 
-        current = [
-            r["topic_idx"]
-            for r in conn.execute(
-                "SELECT topic_idx FROM team_forbidden WHERE team_id = ? ORDER BY topic_idx",
-                (team["id"],),
+        # 2) 短写事务：复核后落库；任何校验失败都整体回滚，原禁题/结果/流水不变
+        with transaction() as conn:
+            # 快照后同轮入账可能已推进：重新读取当前禁题集合
+            current = [
+                r["topic_idx"]
+                for r in conn.execute(
+                    "SELECT topic_idx FROM team_forbidden WHERE team_id = ? "
+                    "ORDER BY topic_idx",
+                    (team_id,),
+                )
+            ]
+            if payload.topic_idx in current:
+                # 重复补报视为幂等成功
+                return _forbid_ok(round_id, payload.team_idx, team_name, current)
+
+            # 规则 1：不得使已揭晓的题违规（该队参与的已揭晓场次抽到了这道题）
+            viol = conn.execute(
+                """
+                SELECT m.idx FROM matches m
+                WHERE m.round_id = ? AND m.drawn_topic_idx = ?
+                  AND (m.team_a = ? OR m.team_b = ?)
+                """,
+                (round_id, payload.topic_idx, team_id, team_id),
+            ).fetchall()
+            if viol:
+                raise ServiceError(
+                    409,
+                    "rejected: topic already drawn for a match involving this team "
+                    f"(matches {[r['idx'] for r in viol]})",
+                )
+
+            # 规则 2：加上该禁题后剩余场次仍须能分齐
+            _, sim_masks, _ = _pending_state(
+                conn, round_id, topic_count, extra_forbidden=(team_id, payload.topic_idx)
             )
-        ]
-        if payload.topic_idx in current:
-            # 重复补报视为幂等成功
-            return _forbid_ok(round_id, payload.team_idx, team["name"], current)
+            if matching.count_matchings(sim_masks) == 0:
+                raise ServiceError(
+                    409,
+                    "rejected: adding this forbidden topic leaves no complete assignment "
+                    "for the remaining matches",
+                )
 
-        # 规则 1：不得使已揭晓的题违规（该队参与的已揭晓场次抽到了这道题）
-        viol = conn.execute(
-            """
-            SELECT m.idx FROM matches m
-            WHERE m.round_id = ? AND m.drawn_topic_idx = ?
-              AND (m.team_a = ? OR m.team_b = ?)
-            """,
-            (round_id, payload.topic_idx, team["id"], team["id"]),
-        ).fetchall()
-        if viol:
-            raise ServiceError(
-                409,
-                "rejected: topic already drawn for a match involving this team "
-                f"(matches {[r['idx'] for r in viol]})",
+            conn.execute(
+                "INSERT INTO team_forbidden(round_id, team_id, topic_idx) VALUES (?, ?, ?)",
+                (round_id, team_id, payload.topic_idx),
             )
-
-        # 规则 2：加上该禁题后剩余场次仍须能分齐
-        allowed = _allowed_masks(conn, round_id, topic_count)
-        # 模拟补报：跳过已揭晓场次，先剔除已占用辩题，
-        # 再把新禁题从该队参与的未揭晓场次允许集合中移除
-        used = 0
-        sim_masks = []
-        pending_rows = conn.execute(
-            """
-            SELECT m.idx, m.team_a, m.team_b, m.drawn_topic_idx
-            FROM matches m WHERE m.round_id = ? ORDER BY m.idx
-            """,
-            (round_id,),
-        ).fetchall()
-        for r in pending_rows:
-            if r["drawn_topic_idx"] is not None:
-                used |= 1 << r["drawn_topic_idx"]
-                continue
-            mask = allowed[r["idx"]]
-            if r["team_a"] == team["id"] or r["team_b"] == team["id"]:
-                mask &= ~(1 << payload.topic_idx)
-            sim_masks.append(mask)
-        sim_masks = [row & ~used for row in sim_masks]
-        if matching.count_matchings(sim_masks) == 0:
-            raise ServiceError(
-                409,
-                "rejected: adding this forbidden topic leaves no complete assignment "
-                "for the remaining matches",
+            _append_event(
+                conn, round_id, "forbid_added",
+                {"team_idx": payload.team_idx, "topic_idx": payload.topic_idx},
             )
-
-        conn.execute(
-            "INSERT INTO team_forbidden(round_id, team_id, topic_idx) VALUES (?, ?, ?)",
-            (round_id, team["id"], payload.topic_idx),
-        )
-        conn.execute(
-            "INSERT INTO event_log(round_id, kind, detail) VALUES (?, ?, ?)",
-            (round_id, "forbid_added",
-             json.dumps({"team_idx": payload.team_idx, "topic_idx": payload.topic_idx})),
-        )
-        new_list = sorted(current + [payload.topic_idx])
-        return _forbid_ok(round_id, payload.team_idx, team["name"], new_list)
+            new_list = sorted(current + [payload.topic_idx])
+            return _forbid_ok(round_id, payload.team_idx, team_name, new_list)
 
 
 def _forbid_ok(round_id: int, team_idx: int, team_name: str, forbidden: list[int]) -> dict:

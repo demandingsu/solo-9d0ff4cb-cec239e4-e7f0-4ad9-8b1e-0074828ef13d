@@ -1,11 +1,16 @@
 """SQLite 持久化与并发控制。
 
-并发语义（题目要求“抽题与补报并发时按入账先后生效”）：
+并发语义：
 
-* 所有写事务在进程内 ``WRITE_LOCK``（可重入锁）保护下串行执行，
-  先抢到锁的请求先入账，后到者看到的是前一个请求提交后的状态；
-* SQLite 自身以 ``PRAGMA busy_timeout`` 兜底，配合 WAL 提升读写并发。
-  本服务单容器部署，进程内锁即确定全局入账顺序。
+* **轮内串行**：每轮一把可重入锁（``_round_locks[round_id]``，见
+  ``round_lock()``），同一轮的抽题/补报按抢到该轮锁的先后入账；
+  后到者看到的是前一请求提交后的状态。
+* **轮间并行**：一轮在锁内读取快照、计算抽题权重或补报可行性时，
+  不持有 SQLite 写事务，因此其他轮次仍可继续抽题、补报并入账。
+* **短写事务**：只在最后落库时进入 ``transaction()``（进程内短写锁 +
+  ``BEGIN IMMEDIATE``），把“更新结果/禁题 + 记流水”原子提交。
+  本服务单容器单进程部署，轮锁即确定轮内入账顺序；SQLite 的
+  ``busy_timeout`` 与 WAL 负责短写事务之间的互斥和读写并发。
 """
 
 from __future__ import annotations
@@ -16,8 +21,24 @@ import threading
 from contextlib import contextmanager
 from collections.abc import Iterator
 
-# 可重入：service 层的业务事务内可能嵌套获取
+# 所有写事务的短锁：只覆盖真正的落库动作，不覆盖业务计算。
+# 可重入：service 层偶尔在同一线程内嵌套。
 WRITE_LOCK = threading.RLock()
+
+# 每轮一把锁：同一轮抽题/补报串行，不同轮互不影响。
+_round_locks: dict[int, threading.RLock] = {}
+_round_locks_guard = threading.Lock()
+
+
+def round_lock(round_id: int) -> threading.RLock:
+    """返回某轮的写锁（按 round_id 懒创建，进程内唯一）。"""
+    with _round_locks_guard:
+        lock = _round_locks.get(round_id)
+        if lock is None:
+            lock = threading.RLock()
+            _round_locks[round_id] = lock
+        return lock
+
 
 DEFAULT_DB_PATH = os.environ.get("DEBATE_DB_PATH", "/data/debate.db")
 
@@ -31,7 +52,6 @@ def _connect(db_path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
-    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -122,6 +142,9 @@ def init_db(db_path: str | None = None) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = _connect(path)
     try:
+        # WAL 只在初始化时设置一次并持久化在数据库文件里；只读连接不再执行
+        # 这个“可能写库”的 PRAGMA，避免多轮并发读取时无谓争抢写锁。
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
         conn.commit()
     finally:
